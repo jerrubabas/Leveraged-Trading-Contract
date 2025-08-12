@@ -8,6 +8,8 @@
 (define-constant ERR_INVALID_AMOUNT (err u107))
 (define-constant ERR_MARKET_CLOSED (err u108))
 (define-constant ERR_INSUFFICIENT_LIQUIDITY (err u109))
+(define-constant ERR_ORDER_NOT_FOUND (err u110))
+(define-constant ERR_INVALID_PRICE_TARGET (err u111))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant MAX_LEVERAGE u10)
@@ -32,6 +34,12 @@
 (define-map asset-prices (string-ascii 10) uint)
 (define-map total-liquidity principal uint)
 (define-map market-status (string-ascii 10) bool)
+(define-map stop-loss-orders 
+  {user: principal, id: uint} 
+  {price-target: uint, is-active: bool})
+(define-map take-profit-orders 
+  {user: principal, id: uint} 
+  {price-target: uint, is-active: bool})
 
 (define-data-var platform-fee uint u50)
 (define-data-var total-positions uint u0)
@@ -102,6 +110,8 @@
   )
     (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
     (map-delete positions position-key)
+    (map-delete stop-loss-orders position-key)
+    (map-delete take-profit-orders position-key)
     (map-set user-balances tx-sender (+ user-balance final-amount))
     (var-set total-positions (- (var-get total-positions) u1))
     (ok final-amount)))
@@ -128,6 +138,8 @@
     (asserts! (< margin-ratio LIQUIDATION_THRESHOLD) ERR_LIQUIDATION_THRESHOLD)
     
     (map-delete positions position-key)
+    (map-delete stop-loss-orders position-key)
+    (map-delete take-profit-orders position-key)
     (map-set user-balances user (+ user-balance remaining-margin))
     (map-set user-balances tx-sender (+ liquidator-balance liquidation-reward))
     (var-set total-positions (- (var-get total-positions) u1))
@@ -146,6 +158,114 @@
     (map-set user-balances tx-sender (- user-balance amount))
     (map-set positions position-key (merge position-data {margin: (+ current-margin amount)}))
     (ok (+ current-margin amount))))
+
+(define-public (set-stop-loss (position-id uint) (price-target uint))
+  (let (
+    (position-key {user: tx-sender, id: position-id})
+    (position-data (unwrap! (map-get? positions position-key) ERR_POSITION_NOT_FOUND))
+    (entry-price (get entry-price position-data))
+    (is-long (get is-long position-data))
+  )
+    (asserts! (> price-target u0) ERR_INVALID_AMOUNT)
+    (asserts! 
+      (if is-long 
+        (< price-target entry-price) 
+        (> price-target entry-price)) 
+      ERR_INVALID_PRICE_TARGET)
+    (map-set stop-loss-orders position-key {price-target: price-target, is-active: true})
+    (ok price-target)))
+
+(define-public (set-take-profit (position-id uint) (price-target uint))
+  (let (
+    (position-key {user: tx-sender, id: position-id})
+    (position-data (unwrap! (map-get? positions position-key) ERR_POSITION_NOT_FOUND))
+    (entry-price (get entry-price position-data))
+    (is-long (get is-long position-data))
+  )
+    (asserts! (> price-target u0) ERR_INVALID_AMOUNT)
+    (asserts! 
+      (if is-long 
+        (> price-target entry-price) 
+        (< price-target entry-price)) 
+      ERR_INVALID_PRICE_TARGET)
+    (map-set take-profit-orders position-key {price-target: price-target, is-active: true})
+    (ok price-target)))
+
+(define-public (cancel-stop-loss (position-id uint))
+  (let ((position-key {user: tx-sender, id: position-id}))
+    (asserts! (is-some (map-get? positions position-key)) ERR_POSITION_NOT_FOUND)
+    (map-delete stop-loss-orders position-key)
+    (ok true)))
+
+(define-public (cancel-take-profit (position-id uint))
+  (let ((position-key {user: tx-sender, id: position-id}))
+    (asserts! (is-some (map-get? positions position-key)) ERR_POSITION_NOT_FOUND)
+    (map-delete take-profit-orders position-key)
+    (ok true)))
+
+(define-public (execute-stop-loss-order (user principal) (position-id uint))
+  (let (
+    (position-key {user: user, id: position-id})
+    (position-data (unwrap! (map-get? positions position-key) ERR_POSITION_NOT_FOUND))
+    (stop-loss-order (unwrap! (map-get? stop-loss-orders position-key) ERR_ORDER_NOT_FOUND))
+    (current-price (default-to u0 (map-get? asset-prices (get asset position-data))))
+    (price-target (get price-target stop-loss-order))
+    (is-long (get is-long position-data))
+    (entry-price (get entry-price position-data))
+    (size (get size position-data))
+    (leverage (get leverage position-data))
+    (margin (get margin position-data))
+    (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
+    (pnl (/ (* size price-change leverage) PRECISION))
+    (final-amount (+ margin pnl))
+    (user-balance (default-to u0 (map-get? user-balances user)))
+  )
+    (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
+    (asserts! (get is-active stop-loss-order) ERR_ORDER_NOT_FOUND)
+    (asserts! 
+      (if is-long 
+        (<= current-price price-target) 
+        (>= current-price price-target)) 
+      ERR_INVALID_PRICE_TARGET)
+    
+    (map-delete positions position-key)
+    (map-delete stop-loss-orders position-key)
+    (map-delete take-profit-orders position-key)
+    (map-set user-balances user (+ user-balance final-amount))
+    (var-set total-positions (- (var-get total-positions) u1))
+    (ok final-amount)))
+
+(define-public (execute-take-profit-order (user principal) (position-id uint))
+  (let (
+    (position-key {user: user, id: position-id})
+    (position-data (unwrap! (map-get? positions position-key) ERR_POSITION_NOT_FOUND))
+    (take-profit-order (unwrap! (map-get? take-profit-orders position-key) ERR_ORDER_NOT_FOUND))
+    (current-price (default-to u0 (map-get? asset-prices (get asset position-data))))
+    (price-target (get price-target take-profit-order))
+    (is-long (get is-long position-data))
+    (entry-price (get entry-price position-data))
+    (size (get size position-data))
+    (leverage (get leverage position-data))
+    (margin (get margin position-data))
+    (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
+    (pnl (/ (* size price-change leverage) PRECISION))
+    (final-amount (+ margin pnl))
+    (user-balance (default-to u0 (map-get? user-balances user)))
+  )
+    (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
+    (asserts! (get is-active take-profit-order) ERR_ORDER_NOT_FOUND)
+    (asserts! 
+      (if is-long 
+        (>= current-price price-target) 
+        (<= current-price price-target)) 
+      ERR_INVALID_PRICE_TARGET)
+    
+    (map-delete positions position-key)
+    (map-delete stop-loss-orders position-key)
+    (map-delete take-profit-orders position-key)
+    (map-set user-balances user (+ user-balance final-amount))
+    (var-set total-positions (- (var-get total-positions) u1))
+    (ok final-amount)))
 
 (define-public (set-asset-price (asset (string-ascii 10)) (price uint))
   (begin
@@ -218,6 +338,45 @@
 
 (define-read-only (get-market-status (asset (string-ascii 10)))
   (default-to false (map-get? market-status asset)))
+
+(define-read-only (get-stop-loss-order (user principal) (position-id uint))
+  (map-get? stop-loss-orders {user: user, id: position-id}))
+
+(define-read-only (get-take-profit-order (user principal) (position-id uint))
+  (map-get? take-profit-orders {user: user, id: position-id}))
+
+(define-read-only (has-active-orders (user principal) (position-id uint))
+  (let (
+    (position-key {user: user, id: position-id})
+    (stop-loss (map-get? stop-loss-orders position-key))
+    (take-profit (map-get? take-profit-orders position-key))
+  )
+    (ok {
+      stop-loss: (is-some stop-loss),
+      take-profit: (is-some take-profit)
+    })))
+
+(define-read-only (check-order-triggers (user principal) (position-id uint))
+  (let (
+    (position-key {user: user, id: position-id})
+    (position-data (unwrap! (map-get? positions position-key) ERR_POSITION_NOT_FOUND))
+    (current-price (default-to u0 (map-get? asset-prices (get asset position-data))))
+    (is-long (get is-long position-data))
+    (stop-loss-order (map-get? stop-loss-orders position-key))
+    (take-profit-order (map-get? take-profit-orders position-key))
+  )
+    (ok {
+      stop-loss-triggered: (match stop-loss-order
+        order (if is-long 
+                (<= current-price (get price-target order))
+                (>= current-price (get price-target order)))
+        false),
+      take-profit-triggered: (match take-profit-order
+        order (if is-long 
+                (>= current-price (get price-target order))
+                (<= current-price (get price-target order)))
+        false)
+    })))
 
 (begin
   (map-set asset-prices "BTC" u50000)
