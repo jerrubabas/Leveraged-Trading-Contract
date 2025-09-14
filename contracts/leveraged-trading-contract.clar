@@ -10,6 +10,7 @@
 (define-constant ERR_INSUFFICIENT_LIQUIDITY (err u109))
 (define-constant ERR_ORDER_NOT_FOUND (err u110))
 (define-constant ERR_INVALID_PRICE_TARGET (err u111))
+(define-constant ERR_NO_TRADING_HISTORY (err u112))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant MAX_LEVERAGE u10)
@@ -40,6 +41,35 @@
 (define-map take-profit-orders 
   {user: principal, id: uint} 
   {price-target: uint, is-active: bool})
+(define-map position-history 
+  {user: principal, trade-id: uint} 
+  {
+    asset: (string-ascii 10),
+    size: uint,
+    entry-price: uint,
+    exit-price: uint,
+    leverage: uint,
+    pnl: int,
+    is-long: bool,
+    is-profitable: bool,
+    open-timestamp: uint,
+    close-timestamp: uint,
+    duration: uint,
+    close-type: (string-ascii 20)
+  })
+(define-map user-stats 
+  principal 
+  {
+    total-trades: uint,
+    winning-trades: uint,
+    losing-trades: uint,
+    total-pnl: int,
+    total-volume: uint,
+    largest-win: uint,
+    largest-loss: uint,
+    avg-trade-duration: uint,
+    last-trade-id: uint
+  })
 
 (define-data-var platform-fee uint u50)
 (define-data-var total-positions uint u0)
@@ -104,11 +134,13 @@
     (margin (get margin position-data))
     (is-long (get is-long position-data))
     (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
-    (pnl (/ (* size price-change leverage) PRECISION))
-    (final-amount (+ margin pnl))
+    (pnl-raw (/ (* size price-change leverage) PRECISION))
+    (pnl (to-int pnl-raw))
+    (final-amount (+ margin pnl-raw))
     (user-balance (default-to u0 (map-get? user-balances tx-sender)))
   )
     (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
+    (unwrap-panic (record-trade-history tx-sender position-data current-price pnl "manual-close"))
     (map-delete positions position-key)
     (map-delete stop-loss-orders position-key)
     (map-delete take-profit-orders position-key)
@@ -127,8 +159,9 @@
     (margin (get margin position-data))
     (is-long (get is-long position-data))
     (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
-    (pnl (/ (* size price-change leverage) PRECISION))
-    (margin-ratio (/ (* (+ margin pnl) PRECISION) margin))
+    (pnl-raw (/ (* size price-change leverage) PRECISION))
+    (pnl (to-int pnl-raw))
+    (margin-ratio (/ (* (+ margin pnl-raw) PRECISION) margin))
     (liquidation-reward (/ margin u20))
     (remaining-margin (- margin liquidation-reward))
     (user-balance (default-to u0 (map-get? user-balances user)))
@@ -137,6 +170,7 @@
     (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
     (asserts! (< margin-ratio LIQUIDATION_THRESHOLD) ERR_LIQUIDATION_THRESHOLD)
     
+    (unwrap-panic (record-trade-history user position-data current-price pnl "liquidation"))
     (map-delete positions position-key)
     (map-delete stop-loss-orders position-key)
     (map-delete take-profit-orders position-key)
@@ -216,8 +250,9 @@
     (leverage (get leverage position-data))
     (margin (get margin position-data))
     (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
-    (pnl (/ (* size price-change leverage) PRECISION))
-    (final-amount (+ margin pnl))
+    (pnl-raw (/ (* size price-change leverage) PRECISION))
+    (pnl (to-int pnl-raw))
+    (final-amount (+ margin pnl-raw))
     (user-balance (default-to u0 (map-get? user-balances user)))
   )
     (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
@@ -228,6 +263,7 @@
         (>= current-price price-target)) 
       ERR_INVALID_PRICE_TARGET)
     
+    (unwrap-panic (record-trade-history user position-data current-price pnl "stop-loss"))
     (map-delete positions position-key)
     (map-delete stop-loss-orders position-key)
     (map-delete take-profit-orders position-key)
@@ -248,8 +284,9 @@
     (leverage (get leverage position-data))
     (margin (get margin position-data))
     (price-change (if is-long (- current-price entry-price) (- entry-price current-price)))
-    (pnl (/ (* size price-change leverage) PRECISION))
-    (final-amount (+ margin pnl))
+    (pnl-raw (/ (* size price-change leverage) PRECISION))
+    (pnl (to-int pnl-raw))
+    (final-amount (+ margin pnl-raw))
     (user-balance (default-to u0 (map-get? user-balances user)))
   )
     (asserts! (> current-price u0) ERR_INVALID_AMOUNT)
@@ -260,6 +297,7 @@
         (<= current-price price-target)) 
       ERR_INVALID_PRICE_TARGET)
     
+    (unwrap-panic (record-trade-history user position-data current-price pnl "take-profit"))
     (map-delete positions position-key)
     (map-delete stop-loss-orders position-key)
     (map-delete take-profit-orders position-key)
@@ -286,6 +324,52 @@
     (asserts! (<= fee u500) ERR_INVALID_AMOUNT)
     (var-set platform-fee fee)
     (ok fee)))
+
+(define-private (record-trade-history (user principal) (position-data {asset: (string-ascii 10), size: uint, entry-price: uint, leverage: uint, margin: uint, is-long: bool, timestamp: uint}) (exit-price uint) (pnl int) (close-type (string-ascii 20)))
+  (let (
+    (current-stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+    (trade-id (+ (get last-trade-id current-stats) u1))
+    (is-profitable (>= pnl 0))
+    (duration (- stacks-block-height (get timestamp position-data)))
+    (abs-pnl (if is-profitable (to-uint pnl) (to-uint (- 0 pnl))))
+    (new-total-trades (+ (get total-trades current-stats) u1))
+    (new-winning-trades (if is-profitable (+ (get winning-trades current-stats) u1) (get winning-trades current-stats)))
+    (new-losing-trades (if is-profitable (get losing-trades current-stats) (+ (get losing-trades current-stats) u1)))
+    (new-total-pnl (+ (get total-pnl current-stats) pnl))
+    (new-total-volume (+ (get total-volume current-stats) (get size position-data)))
+    (new-largest-win (if (and is-profitable (> abs-pnl (get largest-win current-stats))) abs-pnl (get largest-win current-stats)))
+    (new-largest-loss (if (and (not is-profitable) (> abs-pnl (get largest-loss current-stats))) abs-pnl (get largest-loss current-stats)))
+    (total-duration (+ (* (get avg-trade-duration current-stats) (get total-trades current-stats)) duration))
+    (new-avg-duration (/ total-duration new-total-trades))
+  )
+    (map-set position-history 
+      {user: user, trade-id: trade-id}
+      {
+        asset: (get asset position-data),
+        size: (get size position-data),
+        entry-price: (get entry-price position-data),
+        exit-price: exit-price,
+        leverage: (get leverage position-data),
+        pnl: pnl,
+        is-long: (get is-long position-data),
+        is-profitable: is-profitable,
+        open-timestamp: (get timestamp position-data),
+        close-timestamp: stacks-block-height,
+        duration: duration,
+        close-type: close-type
+      })
+    (map-set user-stats user {
+      total-trades: new-total-trades,
+      winning-trades: new-winning-trades,
+      losing-trades: new-losing-trades,
+      total-pnl: new-total-pnl,
+      total-volume: new-total-volume,
+      largest-win: new-largest-win,
+      largest-loss: new-largest-loss,
+      avg-trade-duration: new-avg-duration,
+      last-trade-id: trade-id
+    })
+    (ok trade-id)))
 
 (define-read-only (get-user-balance (user principal))
   (default-to u0 (map-get? user-balances user)))
@@ -377,6 +461,64 @@
                 (<= current-price (get price-target order)))
         false)
     })))
+
+(define-read-only (get-user-trading-stats (user principal))
+  (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+
+(define-read-only (get-trade-history (user principal) (trade-id uint))
+  (map-get? position-history {user: user, trade-id: trade-id}))
+
+(define-read-only (calculate-win-rate (user principal))
+  (let (
+    (stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+    (total (get total-trades stats))
+    (wins (get winning-trades stats))
+  )
+    (if (> total u0)
+      (ok (/ (* wins u10000) total))
+      (err ERR_NO_TRADING_HISTORY))))
+
+(define-read-only (get-profit-loss-ratio (user principal))
+  (let (
+    (stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+    (largest-win (get largest-win stats))
+    (largest-loss (get largest-loss stats))
+  )
+    (if (and (> largest-win u0) (> largest-loss u0))
+      (ok (/ (* largest-win u10000) largest-loss))
+      (err ERR_NO_TRADING_HISTORY))))
+
+(define-read-only (get-performance-summary (user principal))
+  (let (
+    (stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+    (total-trades (get total-trades stats))
+    (winning-trades (get winning-trades stats))
+    (losing-trades (get losing-trades stats))
+    (win-rate (if (> total-trades u0) (/ (* winning-trades u10000) total-trades) u0))
+    (avg-pnl (if (> total-trades u0) (/ (get total-pnl stats) (to-int total-trades)) 0))
+  )
+    (ok {
+      total-trades: total-trades,
+      winning-trades: winning-trades,
+      losing-trades: losing-trades,
+      win-rate: win-rate,
+      total-pnl: (get total-pnl stats),
+      avg-pnl-per-trade: avg-pnl,
+      total-volume: (get total-volume stats),
+      largest-win: (get largest-win stats),
+      largest-loss: (get largest-loss stats),
+      avg-trade-duration: (get avg-trade-duration stats)
+    })))
+
+(define-read-only (get-recent-trades (user principal) (count uint))
+  (let (
+    (stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
+    (last-trade-id (get last-trade-id stats))
+    (start-id (if (>= last-trade-id count) (- last-trade-id count) u0))
+  )
+    (if (> last-trade-id u0)
+      (ok {last-trade-id: last-trade-id, start-from: (+ start-id u1)})
+      (err ERR_NO_TRADING_HISTORY))))
 
 (begin
   (map-set asset-prices "BTC" u50000)

@@ -8,6 +8,7 @@ A comprehensive Clarity smart contract for leveraged trading with advanced margi
 - 💰 **Margin Management** - Sophisticated margin requirements and maintenance
 - ⚡ **Liquidation System** - Automatic position liquidation when margin falls below threshold
 - 🛡️ **Stop-Loss & Take-Profit Orders** - Automated risk management with price-triggered position closure
+- 📊 **Position History & Analytics** - Comprehensive trading performance tracking and analytics
 - 🔒 **Risk Management** - Built-in safeguards and position monitoring
 - 💎 **Multi-Asset Support** - Trade BTC, ETH, SOL and other assets
 - 🎛️ **Platform Controls** - Admin functions for price feeds and market status
@@ -57,6 +58,16 @@ A comprehensive Clarity smart contract for leveraged trading with advanced margi
 (get-take-profit-order (user principal) (position-id uint))
 (has-active-orders (user principal) (position-id uint))
 (check-order-triggers (user principal) (position-id uint))
+```
+
+#### 📊 Performance Analytics
+```clarity
+(get-user-trading-stats (user principal))
+(get-trade-history (user principal) (trade-id uint))
+(calculate-win-rate (user principal))
+(get-profit-loss-ratio (user principal))
+(get-performance-summary (user principal))
+(get-recent-trades (user principal) (count uint))
 ```
 
 ## 🛠️ Setup & Usage
@@ -109,7 +120,12 @@ clarinet deploy
 (contract-call? .leveraged-trading-contract set-take-profit u1 u55000)
 ```
 
-### 6. Close Position
+### 6. View Trading Performance
+```clarity
+(contract-call? .leveraged-trading-contract get-performance-summary tx-sender)
+```
+
+### 7. Close Position
 ```clarity
 (contract-call? .leveraged-trading-contract close-position u1)
 ```
