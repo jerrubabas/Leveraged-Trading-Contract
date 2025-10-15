@@ -11,12 +11,21 @@
 (define-constant ERR_ORDER_NOT_FOUND (err u110))
 (define-constant ERR_INVALID_PRICE_TARGET (err u111))
 (define-constant ERR_NO_TRADING_HISTORY (err u112))
+(define-constant ERR_ALREADY_REFERRED (err u113))
+(define-constant ERR_SELF_REFERRAL (err u114))
+(define-constant ERR_INVALID_REFERRER (err u115))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant MAX_LEVERAGE u10)
 (define-constant LIQUIDATION_THRESHOLD u8000)
 (define-constant MAINTENANCE_MARGIN u1000)
 (define-constant PRECISION u10000)
+(define-constant REFERRAL_REWARD_RATE u2000)
+(define-constant REFEREE_DISCOUNT_RATE u500)
+(define-constant TIER_2_THRESHOLD u5)
+(define-constant TIER_3_THRESHOLD u20)
+(define-constant TIER_2_BONUS u500)
+(define-constant TIER_3_BONUS u1000)
 
 (define-map user-balances principal uint)
 (define-map positions 
@@ -70,6 +79,23 @@
     avg-trade-duration: uint,
     last-trade-id: uint
   })
+(define-map referral-relationships 
+  principal 
+  {
+    referrer: principal,
+    has-referrer: bool,
+    join-timestamp: uint
+  })
+(define-map referrer-stats 
+  principal 
+  {
+    total-referrals: uint,
+    active-referrals: uint,
+    total-rewards-earned: uint,
+    total-volume-generated: uint,
+    tier: uint
+  })
+(define-map unclaimed-rewards principal uint)
 
 (define-data-var platform-fee uint u50)
 (define-data-var total-positions uint u0)
@@ -99,13 +125,21 @@
     (asset-price (default-to u0 (map-get? asset-prices asset)))
     (position-id (+ (default-to u0 (map-get? position-counter tx-sender)) u1))
     (market-open (default-to false (map-get? market-status asset)))
-    (fee (/ (* size (var-get platform-fee)) PRECISION))
+    (base-fee (/ (* size (var-get platform-fee)) PRECISION))
+    (referral-info (map-get? referral-relationships tx-sender))
+    (has-referrer (match referral-info relationship (get has-referrer relationship) false))
+    (discount (if has-referrer (/ (* base-fee REFEREE_DISCOUNT_RATE) PRECISION) u0))
+    (fee (- base-fee discount))
     (total-cost (+ required-margin fee))
   )
     (asserts! market-open ERR_MARKET_CLOSED)
     (asserts! (and (> size u0) (> leverage u0) (<= leverage MAX_LEVERAGE)) ERR_INVALID_LEVERAGE)
     (asserts! (> asset-price u0) ERR_INVALID_AMOUNT)
     (asserts! (>= user-balance total-cost) ERR_INSUFFICIENT_BALANCE)
+    
+    (if has-referrer
+      (unwrap-panic (process-referral-rewards tx-sender base-fee size))
+      true)
     
     (map-set user-balances tx-sender (- user-balance total-cost))
     (map-set positions 
@@ -325,6 +359,67 @@
     (var-set platform-fee fee)
     (ok fee)))
 
+(define-public (register-referral (referrer principal))
+  (let (
+    (current-relationship (map-get? referral-relationships tx-sender))
+    (referrer-exists (is-some (map-get? user-balances referrer)))
+  )
+    (asserts! (is-none current-relationship) ERR_ALREADY_REFERRED)
+    (asserts! (not (is-eq tx-sender referrer)) ERR_SELF_REFERRAL)
+    (asserts! referrer-exists ERR_INVALID_REFERRER)
+    
+    (map-set referral-relationships tx-sender {
+      referrer: referrer,
+      has-referrer: true,
+      join-timestamp: stacks-block-height
+    })
+    
+    (let (
+      (referrer-data (default-to {total-referrals: u0, active-referrals: u0, total-rewards-earned: u0, total-volume-generated: u0, tier: u1} (map-get? referrer-stats referrer)))
+      (new-total (+ (get total-referrals referrer-data) u1))
+      (new-active (+ (get active-referrals referrer-data) u1))
+      (new-tier (if (>= new-total TIER_3_THRESHOLD) u3 (if (>= new-total TIER_2_THRESHOLD) u2 u1)))
+    )
+      (map-set referrer-stats referrer {
+        total-referrals: new-total,
+        active-referrals: new-active,
+        total-rewards-earned: (get total-rewards-earned referrer-data),
+        total-volume-generated: (get total-volume-generated referrer-data),
+        tier: new-tier
+      }))
+    (ok true)))
+
+(define-public (claim-referral-rewards)
+  (let (
+    (unclaimed (default-to u0 (map-get? unclaimed-rewards tx-sender)))
+    (user-balance (default-to u0 (map-get? user-balances tx-sender)))
+  )
+    (asserts! (> unclaimed u0) ERR_INVALID_AMOUNT)
+    (map-set unclaimed-rewards tx-sender u0)
+    (map-set user-balances tx-sender (+ user-balance unclaimed))
+    (ok unclaimed)))
+
+(define-private (process-referral-rewards (trader principal) (fee uint) (volume uint))
+  (let (
+    (referral-info (unwrap! (map-get? referral-relationships trader) (ok false)))
+    (referrer (get referrer referral-info))
+    (referrer-data (default-to {total-referrals: u0, active-referrals: u0, total-rewards-earned: u0, total-volume-generated: u0, tier: u1} (map-get? referrer-stats referrer)))
+    (tier (get tier referrer-data))
+    (tier-bonus (if (is-eq tier u3) TIER_3_BONUS (if (is-eq tier u2) TIER_2_BONUS u0)))
+    (reward-rate (+ REFERRAL_REWARD_RATE tier-bonus))
+    (reward (/ (* fee reward-rate) PRECISION))
+    (current-unclaimed (default-to u0 (map-get? unclaimed-rewards referrer)))
+  )
+    (map-set unclaimed-rewards referrer (+ current-unclaimed reward))
+    (map-set referrer-stats referrer {
+      total-referrals: (get total-referrals referrer-data),
+      active-referrals: (get active-referrals referrer-data),
+      total-rewards-earned: (+ (get total-rewards-earned referrer-data) reward),
+      total-volume-generated: (+ (get total-volume-generated referrer-data) volume),
+      tier: tier
+    })
+    (ok true)))
+
 (define-private (record-trade-history (user principal) (position-data {asset: (string-ascii 10), size: uint, entry-price: uint, leverage: uint, margin: uint, is-long: bool, timestamp: uint}) (exit-price uint) (pnl int) (close-type (string-ascii 20)))
   (let (
     (current-stats (default-to {total-trades: u0, winning-trades: u0, losing-trades: u0, total-pnl: 0, total-volume: u0, largest-win: u0, largest-loss: u0, avg-trade-duration: u0, last-trade-id: u0} (map-get? user-stats user)))
@@ -519,6 +614,45 @@
     (if (> last-trade-id u0)
       (ok {last-trade-id: last-trade-id, start-from: (+ start-id u1)})
       (err ERR_NO_TRADING_HISTORY))))
+
+(define-read-only (get-referral-relationship (user principal))
+  (map-get? referral-relationships user))
+
+(define-read-only (get-referrer-stats (referrer principal))
+  (default-to {total-referrals: u0, active-referrals: u0, total-rewards-earned: u0, total-volume-generated: u0, tier: u1} (map-get? referrer-stats referrer)))
+
+(define-read-only (get-unclaimed-rewards (user principal))
+  (default-to u0 (map-get? unclaimed-rewards user)))
+
+(define-read-only (calculate-referral-earnings (user principal))
+  (let (
+    (stats (default-to {total-referrals: u0, active-referrals: u0, total-rewards-earned: u0, total-volume-generated: u0, tier: u1} (map-get? referrer-stats user)))
+    (total-earned (get total-rewards-earned stats))
+    (unclaimed (default-to u0 (map-get? unclaimed-rewards user)))
+    (claimed (- total-earned unclaimed))
+  )
+    (ok {
+      total-earned: total-earned,
+      claimed: claimed,
+      unclaimed: unclaimed,
+      tier: (get tier stats)
+    })))
+
+(define-read-only (get-referral-tier-info (user principal))
+  (let (
+    (stats (default-to {total-referrals: u0, active-referrals: u0, total-rewards-earned: u0, total-volume-generated: u0, tier: u1} (map-get? referrer-stats user)))
+    (current-tier (get tier stats))
+    (total-refs (get total-referrals stats))
+    (next-tier-threshold (if (is-eq current-tier u1) TIER_2_THRESHOLD (if (is-eq current-tier u2) TIER_3_THRESHOLD u0)))
+    (refs-needed (if (> next-tier-threshold u0) (- next-tier-threshold total-refs) u0))
+  )
+    (ok {
+      current-tier: current-tier,
+      total-referrals: total-refs,
+      next-tier-threshold: next-tier-threshold,
+      referrals-needed: refs-needed,
+      reward-rate: (if (is-eq current-tier u3) (+ REFERRAL_REWARD_RATE TIER_3_BONUS) (if (is-eq current-tier u2) (+ REFERRAL_REWARD_RATE TIER_2_BONUS) REFERRAL_REWARD_RATE))
+    })))
 
 (begin
   (map-set asset-prices "BTC" u50000)

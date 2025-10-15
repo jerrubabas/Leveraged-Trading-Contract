@@ -9,6 +9,7 @@ A comprehensive Clarity smart contract for leveraged trading with advanced margi
 - ⚡ **Liquidation System** - Automatic position liquidation when margin falls below threshold
 - 🛡️ **Stop-Loss & Take-Profit Orders** - Automated risk management with price-triggered position closure
 - 📊 **Position History & Analytics** - Comprehensive trading performance tracking and analytics
+- 🎁 **Referral & Rewards System** - Tiered rewards with fee sharing for viral growth
 - 🔒 **Risk Management** - Built-in safeguards and position monitoring
 - 💎 **Multi-Asset Support** - Trade BTC, ETH, SOL and other assets
 - 🎛️ **Platform Controls** - Admin functions for price feeds and market status
@@ -70,6 +71,17 @@ A comprehensive Clarity smart contract for leveraged trading with advanced margi
 (get-recent-trades (user principal) (count uint))
 ```
 
+#### 🎁 Referral System
+```clarity
+(register-referral (referrer principal))
+(claim-referral-rewards)
+(get-referral-relationship (user principal))
+(get-referrer-stats (referrer principal))
+(get-unclaimed-rewards (user principal))
+(calculate-referral-earnings (user principal))
+(get-referral-tier-info (user principal))
+```
+
 ## 🛠️ Setup & Usage
 
 ### Prerequisites
@@ -125,7 +137,17 @@ clarinet deploy
 (contract-call? .leveraged-trading-contract get-performance-summary tx-sender)
 ```
 
-### 7. Close Position
+### 7. Register with Referral Code
+```clarity
+(contract-call? .leveraged-trading-contract register-referral 'SP2ABC...XYZ)
+```
+
+### 8. Claim Referral Rewards
+```clarity
+(contract-call? .leveraged-trading-contract claim-referral-rewards)
+```
+
+### 9. Close Position
 ```clarity
 (contract-call? .leveraged-trading-contract close-position u1)
 ```
@@ -169,6 +191,25 @@ The contract uses several key data structures:
 - **positions**: Store position details with unique IDs
 - **asset-prices**: Maintain current asset prices
 - **market-status**: Control market open/close status
+- **referral-relationships**: Track referrer-referee connections
+- **referrer-stats**: Store referral performance metrics
+- **unclaimed-rewards**: Track pending referral rewards
+
+## 🎁 Referral System Details
+
+### Reward Structure
+- **Referral Reward Rate**: 20% of platform fees from referred traders
+- **Referee Discount**: 5% fee discount for referred users
+- **Tier 1** (0-4 referrals): Base 20% reward rate
+- **Tier 2** (5-19 referrals): 25% reward rate (+5% bonus)
+- **Tier 3** (20+ referrals): 30% reward rate (+10% bonus)
+
+### How It Works
+1. New users register with a referrer's address
+2. Referred users get 5% discount on trading fees
+3. Referrers earn rewards from their referrals' trading activity
+4. Tier upgrades happen automatically based on total referrals
+5. Rewards accumulate and can be claimed anytime
 
 ## 🤝 Contributing
 
