@@ -475,6 +475,31 @@
 (define-read-only (get-asset-price (asset (string-ascii 10)))
   (default-to u0 (map-get? asset-prices asset)))
 
+(define-read-only (quote-open-position (user principal) (asset (string-ascii 10)) (size uint) (leverage uint))
+  (let (
+    (user-balance (default-to u0 (map-get? user-balances user)))
+    (asset-price (default-to u0 (map-get? asset-prices asset)))
+    (market-open (default-to false (map-get? market-status asset)))
+    (valid-leverage (and (> leverage u0) (<= leverage MAX_LEVERAGE)))
+    (required-margin (if valid-leverage (/ size leverage) u0))
+    (base-fee (/ (* size (var-get platform-fee)) PRECISION))
+    (referral-info (map-get? referral-relationships user))
+    (has-referrer (match referral-info relationship (get has-referrer relationship) false))
+    (discount (if has-referrer (/ (* base-fee REFEREE_DISCOUNT_RATE) PRECISION) u0))
+    (fee (- base-fee discount))
+    (total-cost (+ required-margin fee))
+    (can-open (and market-open (> asset-price u0) (> size u0) valid-leverage (>= user-balance total-cost)))
+  )
+    (ok {
+      asset-price: asset-price,
+      required-margin: required-margin,
+      base-fee: base-fee,
+      discount: discount,
+      fee: fee,
+      total-cost: total-cost,
+      can-open: can-open
+    })))
+
 (define-read-only (get-position-pnl (user principal) (position-id uint))
   (let (
     (position-data (unwrap! (map-get? positions {user: user, id: position-id}) ERR_POSITION_NOT_FOUND))
