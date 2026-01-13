@@ -512,6 +512,28 @@
   )
     (ok (/ (* size price-change leverage) PRECISION))))
 
+(define-read-only (quote-close-position (user principal) (position-id uint) (price uint))
+  (let (
+    (position-data (unwrap! (map-get? positions {user: user, id: position-id}) ERR_POSITION_NOT_FOUND))
+    (entry-price (get entry-price position-data))
+    (size (get size position-data))
+    (leverage (get leverage position-data))
+    (margin (get margin position-data))
+    (is-long (get is-long position-data))
+    (price-change (if is-long (- price entry-price) (- entry-price price)))
+    (pnl (/ (* size price-change leverage) PRECISION))
+    (final-amount (+ margin pnl))
+    (ratio (/ (* (+ margin pnl) PRECISION) margin))
+    (liquidatable (< ratio LIQUIDATION_THRESHOLD))
+  )
+    (asserts! (> price u0) ERR_INVALID_AMOUNT)
+    (ok {
+      pnl: pnl,
+      final-amount: final-amount,
+      margin-ratio: ratio,
+      liquidatable: liquidatable
+    })))
+
 (define-read-only (get-margin-ratio (user principal) (position-id uint))
   (let (
     (position-data (unwrap! (map-get? positions {user: user, id: position-id}) ERR_POSITION_NOT_FOUND))
